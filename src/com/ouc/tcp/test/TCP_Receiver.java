@@ -1,96 +1,145 @@
-/***************************2.1: ACK/NACK*****************/
-/***** Feng Hong; 2015-12-09******************************/
 package com.ouc.tcp.test;
+
+import com.ouc.tcp.client.TCP_Receiver_ADT;
+import com.ouc.tcp.message.*;
 
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
-
-import com.ouc.tcp.client.TCP_Receiver_ADT;
-import com.ouc.tcp.message.*;
-import com.ouc.tcp.tool.TCP_TOOL;
+import java.net.InetAddress;
+import java.util.*;
 
 public class TCP_Receiver extends TCP_Receiver_ADT {
 
-    private TCP_PACKET ackPack;	//回复的ACK报文段
-    int sequence=1;//用于记录当前待接收的包序号，注意包序号不完全是
+    private TCP_PACKET ackPack;
+    private int expectedSeq = 1;
+    private int lastAckSent = 0;
 
-    /*构造函数*/
+    // SR协议：缓存乱序到达的包
+    private Map<Integer, TCP_PACKET> outOfOrderPackets;
+    private final int RECEIVE_WINDOW_SIZE = 4;
+
     public TCP_Receiver() {
-        super();	//调用超类构造函数
-        super.initTCP_Receiver(this);	//初始化TCP接收端
+        super();
+        super.initTCP_Receiver(this);
+        expectedSeq = 1;
+        lastAckSent = 0;
+        dataQueue = new LinkedList<>();
+        outOfOrderPackets = new HashMap<>();
     }
 
     @Override
-    //接收到数据报：检查校验和，设置回复的ACK报文段
     public void rdt_recv(TCP_PACKET recvPack) {
-        //检查校验码，生成ACK
-        if(CheckSum.computeChkSum(recvPack) == recvPack.getTcpH().getTh_sum()) {
-            //生成ACK报文段（设置确认号）
-            tcpH.setTh_ack(recvPack.getTcpH().getTh_seq());
-            ackPack = new TCP_PACKET(tcpH, tcpS, recvPack.getSourceAddr());
-            tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
-            //回复ACK报文段
-            reply(ackPack);
+        short computedChkSum = CheckSum.computeChkSum(recvPack);
+        short receivedChkSum = recvPack.getTcpH().getTh_sum();
 
-            //将接收到的正确有序的数据插入data队列，准备交付
-            dataQueue.add(recvPack.getTcpS().getData());
-            sequence++;
-        }else{
-            System.out.println("Recieve Computed: "+CheckSum.computeChkSum(recvPack));
-            System.out.println("Recieved Packet"+recvPack.getTcpH().getTh_sum());
-            System.out.println("Problem: Packet Number: "+recvPack.getTcpH().getTh_seq()+" + InnerSeq:  "+sequence);
-            tcpH.setTh_ack(-1);
-            ackPack = new TCP_PACKET(tcpH, tcpS, recvPack.getSourceAddr());
-            tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
-            //回复ACK报文段
-            reply(ackPack);
+        int recvSeq = recvPack.getTcpH().getTh_seq();
+
+        System.out.println("\n=== RECEIVER ===");
+        System.out.println("Received seq=" + recvSeq + ", expected=" + expectedSeq);
+
+        if(computedChkSum == receivedChkSum) {
+            // 校验和正确
+            System.out.println("Checksum correct for packet: " + recvSeq);
+
+            // SR协议：发送该包的ACK（无论是否按序）
+            sendAck(recvSeq, recvPack.getSourceAddr());
+            lastAckSent = recvSeq;
+
+            if (recvSeq == expectedSeq) {
+                // 按序到达
+                System.out.println("In-order packet received: seq=" + recvSeq);
+
+                // 1. 将数据插入data队列
+                dataQueue.add(recvPack.getTcpS().getData());
+
+                // 2. 更新期望序列号
+                expectedSeq++;
+
+                // 3. 检查是否有缓存的包可以按序交付
+                checkAndDeliverCachedPackets();
+
+                // 4. 尝试交付数据
+                if(dataQueue.size() >= 20) {
+                    deliver_data();
+                }
+            } else if (recvSeq > expectedSeq && recvSeq < expectedSeq + RECEIVE_WINDOW_SIZE) {
+                // 乱序但在窗口内，缓存它
+                System.out.println("Out-of-order packet within window, caching: seq=" + recvSeq);
+                outOfOrderPackets.put(recvSeq, recvPack);
+            } else if (recvSeq < expectedSeq) {
+                // 重复包
+                System.out.println("Duplicate packet: seq=" + recvSeq);
+                // 仍然发送ACK，但不需要处理数据
+            } else {
+                // 超出接收窗口
+                System.out.println("Packet outside receive window, ignoring: seq=" + recvSeq);
+            }
+        } else {
+            // 校验和错误
+            System.out.println("Checksum error! Packet corrupted: " + recvSeq);
+
+            // SR协议：不发送ACK给损坏的包
+            // 或者发送前一个正确包的ACK（根据具体实现）
+            sendAck(expectedSeq - 1, recvPack.getSourceAddr());
+            lastAckSent = expectedSeq - 1;
+        }
+    }
+
+    // 检查缓存的包是否可以按序交付
+    private void checkAndDeliverCachedPackets() {
+        while (outOfOrderPackets.containsKey(expectedSeq)) {
+            System.out.println("Delivering cached packet: seq=" + expectedSeq);
+            TCP_PACKET cachedPacket = outOfOrderPackets.remove(expectedSeq);
+            dataQueue.add(cachedPacket.getTcpS().getData());
+            expectedSeq++;
+        }
+        System.out.println("New expectedSeq after delivering cached: " + expectedSeq);
+    }
+
+    private void sendAck(int ackSeq, InetAddress destAddr) {
+        if (ackSeq == lastAckSent) {
+            System.out.println("Duplicate ACK for seq: " + ackSeq);
         }
 
-        System.out.println();
+        tcpH.setTh_seq(0);
+        tcpH.setTh_ack(ackSeq);
 
+        ackPack = new TCP_PACKET(tcpH, tcpS, destAddr);
+        tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
+        reply(ackPack);
 
-        //交付数据（每20组数据交付一次）
-        if(dataQueue.size() == 20)
-            deliver_data();
+        System.out.println("Sent ACK for seq: " + ackSeq);
     }
 
     @Override
-    //交付数据（将数据写入文件）；不需要修改
     public void deliver_data() {
-        //检查dataQueue，将数据写入文件
         File fw = new File("recvData.txt");
         BufferedWriter writer;
 
         try {
             writer = new BufferedWriter(new FileWriter(fw, true));
 
-            //循环检查data队列中是否有新交付数据
             while(!dataQueue.isEmpty()) {
                 int[] data = dataQueue.poll();
 
-                //将数据写入文件
                 for(int i = 0; i < data.length; i++) {
                     writer.write(data[i] + "\n");
                 }
 
-                writer.flush();		//清空输出缓存
+                writer.flush();
             }
             writer.close();
+            System.out.println("Data delivered to file, remaining in queue: " + dataQueue.size());
         } catch (IOException e) {
-            // TODO Auto-generated catch block
             e.printStackTrace();
         }
     }
 
     @Override
-    //回复ACK报文段
     public void reply(TCP_PACKET replyPack) {
-        //设置错误控制标志
-        tcpH.setTh_eflag((byte)0);	//eFlag = 0，信道无错误，接收方向发送方发送ACK或NACK信息时不会出现错误
-        //发送数据报
+        tcpH.setTh_eflag((byte)7);
         client.send(replyPack);
     }
-
 }

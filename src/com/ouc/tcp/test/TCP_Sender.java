@@ -1,86 +1,238 @@
-/***************************2.1: ACK/NACK
- **************************** Feng Hong; 2015-12-09*/
-
 package com.ouc.tcp.test;
 
 import com.ouc.tcp.client.TCP_Sender_ADT;
-import com.ouc.tcp.client.UDT_RetransTask;
-import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
-import com.ouc.tcp.tool.TCP_TOOL;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class TCP_Sender extends TCP_Sender_ADT {
 
-    private TCP_PACKET tcpPack;	//待发送的TCP数据报
-    private volatile int flag = 0;
+    private TCP_PACKET tcpPack;
+    private int nextSeqNum = 1;
+    private int baseSeq = 1;
+    private final int WINDOW_SIZE = 4;
 
-    /*构造函数*/
+    // SR协议：为每个包维护单独的状态
+    private static class PacketState {
+        TCP_PACKET packet;
+        Timer timer;
+        boolean acked;
+
+        PacketState(TCP_PACKET packet) {
+            this.packet = packet;
+            this.acked = false;
+        }
+    }
+
+    // 使用Map来管理每个包的状态
+    private Map<Integer, PacketState> sentPackets;
+    // 已确认的包的集合
+    private Set<Integer> ackedPackets;
+
+    // 调试信息
+    private int sendCount = 0;
+    private int ackCount = 0;
+    private int timeoutCount = 0;
+
     public TCP_Sender() {
-        super();	//调用超类构造函数
-        super.initTCP_Sender(this);		//初始化TCP发送端
+        super();
+        super.initTCP_Sender(this);
+        sentPackets = new ConcurrentHashMap<>();
+        ackedPackets = new HashSet<>();
+        ackQueue = new LinkedList<>();
+
+        System.out.println("=== SR Sender Initialized ===");
+        System.out.println("Window Size: " + WINDOW_SIZE);
     }
 
     @Override
-    //可靠发送（应用层调用）：封装应用层数据，产生TCP数据报；需要修改
     public void rdt_send(int dataIndex, int[] appData) {
+        sendCount++;
+        System.out.println("\n=== SEND OPERATION #" + sendCount + " ===");
+        System.out.println("Current state: baseSeq=" + baseSeq + ", nextSeqNum=" + nextSeqNum);
+        System.out.println("Window size: " + getWindowSize() + "/" + WINDOW_SIZE);
 
-        //生成TCP数据报（设置序号和数据字段/校验和),注意打包的顺序
-        tcpH.setTh_seq(dataIndex * appData.length + 1);//包序号设置为字节流号：
-        tcpS.setData(appData);
-        tcpPack = new TCP_PACKET(tcpH, tcpS, destinAddr);
-        //更新带有checksum的TCP 报文头
-        tcpH.setTh_sum(CheckSum.computeChkSum(tcpPack));
-        tcpPack.setTcpH(tcpH);
+        // 检查窗口是否已满
+        if (getWindowSize() >= WINDOW_SIZE) {
+            System.out.println("ERROR: Window full! Cannot send seq " + nextSeqNum);
+            System.out.println("Window contents: " + getWindowContents());
+            return;
+        }
 
-        //发送TCP数据报
+        // 创建包
+        TCP_HEADER newHeader = new TCP_HEADER();
+        newHeader.setTh_seq(nextSeqNum);
+        newHeader.setTh_ack(0);
+        newHeader.setTh_eflag((byte)7);
+
+        TCP_SEGMENT newSegment = new TCP_SEGMENT();
+        newSegment.setData(appData);
+
+        tcpPack = new TCP_PACKET(newHeader, newSegment, destinAddr);
+
+        // 计算校验和
+        short checksum = CheckSum.computeChkSum(tcpPack);
+        newHeader.setTh_sum(checksum);
+
+        // 添加到已发送但未确认的包中
+        PacketState state = new PacketState(tcpPack);
+        sentPackets.put(nextSeqNum, state);
+
+        // 启动该包的定时器
+        startTimerForPacket(nextSeqNum);
+
+        System.out.println("Added packet seq=" + nextSeqNum + " to window");
+        System.out.println("Window contents: " + getWindowContents());
+
+        // 发送包
+        System.out.println("Sending packet seq=" + nextSeqNum);
         udt_send(tcpPack);
-        flag = 0;
 
-        //等待ACK报文
-        //waitACK();
-        while (flag==0);
+        // 更新下一个序列号
+        nextSeqNum++;
+
+        System.out.println("Final state: baseSeq=" + baseSeq + ", nextSeqNum=" + nextSeqNum);
     }
 
-    @Override
-    //不可靠发送：将打包好的TCP数据报通过不可靠传输信道发送；仅需修改错误标志
-    public void udt_send(TCP_PACKET stcpPack) {
-        //设置错误控制标志
-        tcpH.setTh_eflag((byte)0);  //eFlag = 0，信道无错误，发送方像接收方发送数据时不会产生位错
-        //System.out.println("to send: "+stcpPack.getTcpH().getTh_seq());
-        //发送数据报
-        client.send(stcpPack);
-    }
+    // 启动单个包的定时器
+    private void startTimerForPacket(int seqNum) {
+        PacketState state = sentPackets.get(seqNum);
+        if (state == null) return;
 
-    @Override
-    //需要修改
-    public void waitACK() {
-        //循环检查ackQueue
-        //循环检查确认号对列中是否有新收到的ACK
-        if(!ackQueue.isEmpty()){
-            int currentAck=ackQueue.poll();
-            // System.out.println("CurrentAck: "+currentAck);
-            if (currentAck == tcpPack.getTcpH().getTh_seq()){
-                System.out.println("Clear: "+tcpPack.getTcpH().getTh_seq());
-                flag = 1;
-                //break;
-            }else{
-                System.out.println("Retransmit: "+tcpPack.getTcpH().getTh_seq());
-                udt_send(tcpPack);
-                flag = 0;
+        // 如果已有定时器，先取消
+        if (state.timer != null) {
+            state.timer.cancel();
+        }
+
+        state.timer = new Timer();
+        state.timer.schedule(new TimerTask() {
+            @Override
+            public void run() {
+                System.out.println("\n=== TIMEOUT for packet seq=" + seqNum + " ===");
+                handlePacketTimeout(seqNum);
             }
+        }, 200);  // 超时时间200ms
+
+        System.out.println("Started timer for packet seq=" + seqNum);
+    }
+
+    // 停止包的定时器
+    private void stopTimerForPacket(int seqNum) {
+        PacketState state = sentPackets.get(seqNum);
+        if (state != null && state.timer != null) {
+            state.timer.cancel();
+            state.timer = null;
+            System.out.println("Stopped timer for packet seq=" + seqNum);
         }
     }
 
     @Override
-    //接收到ACK报文：检查校验和，将确认号插入ack队列;NACK的确认号为－1；不需要修改
-    public void recv(TCP_PACKET recvPack) {
-        System.out.println("Receive ACK Number： "+ recvPack.getTcpH().getTh_ack());
-        ackQueue.add(recvPack.getTcpH().getTh_ack());
-        System.out.println();
-
-        //处理ACK报文
-        waitACK();
-
+    public void udt_send(TCP_PACKET stcpPack) {
+        int seq = stcpPack.getTcpH().getTh_seq();
+        System.out.println("[Network] Sending packet seq=" + seq + " to network");
+        client.send(stcpPack);
     }
 
+    // SR协议：只重传超时的单个包
+    private void handlePacketTimeout(int seqNum) {
+        PacketState state = sentPackets.get(seqNum);
+        if (state == null || state.acked) {
+            return;
+        }
+
+        timeoutCount++;
+        System.out.println("\n=== SELECTIVE REPEAT: Retransmitting only packet seq=" + seqNum + " ===");
+
+        // 重传该包
+        System.out.println("Retransmitting seq=" + seqNum);
+
+        // 重新计算校验和
+        short checksum = CheckSum.computeChkSum(state.packet);
+        state.packet.getTcpH().setTh_sum(checksum);
+
+        udt_send(state.packet);
+
+        // 重启该包的定时器
+        startTimerForPacket(seqNum);
+    }
+
+    @Override
+    public void recv(TCP_PACKET recvPack) {
+        ackCount++;
+        System.out.println("\n=== RECEIVE ACK #" + ackCount + " ===");
+
+        short computedChkSum = CheckSum.computeChkSum(recvPack);
+        short receivedChkSum = recvPack.getTcpH().getTh_sum();
+
+        System.out.println("ACK checksum - Computed: " + computedChkSum + ", Received: " + receivedChkSum);
+
+        if (computedChkSum == receivedChkSum) {
+            int ackNum = recvPack.getTcpH().getTh_ack();
+            System.out.println("Valid ACK received: " + ackNum);
+            System.out.println("Current baseSeq: " + baseSeq);
+            System.out.println("Window before ACK: " + getWindowContents());
+
+            processAck(ackNum);
+        } else {
+            System.out.println("ERROR: ACK checksum failed! Discarding ACK.");
+        }
+    }
+
+    private void processAck(int ackNum) {
+        System.out.println("Processing ACK=" + ackNum);
+
+        // 标记该包为已确认
+        if (sentPackets.containsKey(ackNum)) {
+            PacketState state = sentPackets.get(ackNum);
+            if (!state.acked) {
+                state.acked = true;
+                stopTimerForPacket(ackNum);
+                ackedPackets.add(ackNum);
+                System.out.println("Marked packet seq=" + ackNum + " as ACKed");
+            }
+        }
+
+        // SR协议：滑动窗口的条件是baseSeq已被确认
+        // 找到最小的未确认的包作为新的baseSeq
+        while (ackedPackets.contains(baseSeq)) {
+            // 从Map中移除已确认且已滑过的包
+            sentPackets.remove(baseSeq);
+            ackedPackets.remove(baseSeq);
+            System.out.println("Sliding window: removed packet seq=" + baseSeq);
+            baseSeq++;
+        }
+
+        System.out.println("New baseSeq: " + baseSeq);
+        System.out.println("Window after ACK: " + getWindowContents());
+    }
+
+    // 辅助方法：计算窗口中的包数量
+    private int getWindowSize() {
+        int count = 0;
+        for (int seq = baseSeq; seq < nextSeqNum; seq++) {
+            if (sentPackets.containsKey(seq) && !ackedPackets.contains(seq)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private String getWindowContents() {
+        StringBuilder sb = new StringBuilder("[");
+        for (int seq = baseSeq; seq < nextSeqNum; seq++) {
+            if (seq > baseSeq) sb.append(" ");
+            sb.append(seq);
+            if (ackedPackets.contains(seq)) {
+                sb.append("(A)");  // A表示已确认
+            }
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    @Override
+    public void waitACK() {
+        // 空实现
+    }
 }
