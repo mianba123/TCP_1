@@ -50,7 +50,7 @@ public class TCP_Sender extends TCP_Sender_ADT {
             return;
         }
 
-        // ✨ 关键修复：为每个包创建新的TCP头部对象！
+        // 关键修复：为每个包创建新的TCP头部对象！
         // 从父类复制默认的TCP头部设置
         // TCP_HEADER newHeader = new TCP_HEADER();
 
@@ -135,7 +135,7 @@ public class TCP_Sender extends TCP_Sender_ADT {
             return;
         }
 
-        // ✨ 关键：重传所有在窗口中的包
+        // 关键：重传所有在窗口中的包
         System.out.println("Go-Back-N: Retransmitting ALL packets in window");
 
         // 创建一个副本来遍历，避免并发修改问题

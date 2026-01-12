@@ -44,7 +44,7 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
                 // 2. 更新期望序列号
                 expectedSeq++;
 
-                // 3. ✨ 关键：发送已确认的包序号（recvSeq）
+                // 3. 关键：发送已确认的包序号（recvSeq）
                 sendAck(recvSeq, recvPack.getSourceAddr());
                 lastAckSent = recvSeq;
 
