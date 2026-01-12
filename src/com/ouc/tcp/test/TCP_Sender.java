@@ -3,27 +3,22 @@ package com.ouc.tcp.test;
 import com.ouc.tcp.client.TCP_Sender_ADT;
 import com.ouc.tcp.message.*;
 
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Timer;
+import java.util.TimerTask;
+import java.util.LinkedList;
 
 public class TCP_Sender extends TCP_Sender_ADT {
 
     private TCP_PACKET tcpPack;
     private int nextSeqNum = 1;
     private int baseSeq = 1;
+    private final int WINDOW_SIZE = 4;
+    // 在TCP_Sender类中添加
+    private int duplicateAckCount = 0;
 
-    // Tahoe协议：累积确认
-    private int lastACKSeq = 0;  // 最近收到的ACK序号
-    private int duplicateACKCount = 0;  // 重复ACK计数
-
-    // Tahoe拥塞控制参数
-    private int cwnd = 1;  // 拥塞窗口大小
-    private int ssthresh = 8;  // 慢启动阈值（初始设为8）
-    private int ConAck = 0;  // 累计ACK计数（用于拥塞避免）
-
-    // 使用Map来管理每个包的状态
-    private Map<Integer, TCP_PACKET> packets;
-    private Timer globalTimer;  // 全局计时器
+    // 简化的窗口管理
+    private LinkedList<TCP_PACKET> sentPackets;  // 已发送但未确认的包
+    private Timer timer;
 
     // 调试信息
     private int sendCount = 0;
@@ -33,106 +28,133 @@ public class TCP_Sender extends TCP_Sender_ADT {
     public TCP_Sender() {
         super();
         super.initTCP_Sender(this);
-        packets = new ConcurrentHashMap<>();
+        sentPackets = new LinkedList<>();
+        timer = new Timer();
         ackQueue = new LinkedList<>();
 
-        // 启动全局计时器
-        startGlobalTimer();
-
-        System.out.println("=== TCP Tahoe Sender Initialized ===");
-        System.out.println("Initial cwnd=" + cwnd + ", ssthresh=" + ssthresh);
+        System.out.println("=== TCP Sender Initialized ===");
+        System.out.println("Window Size: " + WINDOW_SIZE);
     }
 
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
         sendCount++;
         System.out.println("\n=== SEND OPERATION #" + sendCount + " ===");
-        System.out.println("Current state: baseSeq=" + baseSeq +
-                ", nextSeqNum=" + nextSeqNum +
-                ", cwnd=" + cwnd +
-                ", ssthresh=" + ssthresh);
+        System.out.println("Current state: baseSeq=" + baseSeq + ", nextSeqNum=" + nextSeqNum);
+        System.out.println("Window size: " + sentPackets.size() + "/" + WINDOW_SIZE);
 
-        // 检查是否在拥塞窗口内
-        if (nextSeqNum - baseSeq >= cwnd) {
-            System.out.println("Window full! Cannot send seq " + nextSeqNum +
-                    " (cwnd=" + cwnd + ")");
+        // 检查窗口是否已满
+        if (sentPackets.size() >= WINDOW_SIZE) {
+            System.out.println("ERROR: Window full! Cannot send seq " + nextSeqNum);
+            System.out.println("Window contents: " + getWindowContents());
             return;
         }
 
-        // 创建包
+        // ✨ 关键修复：为每个包创建新的TCP头部对象！
+        // 从父类复制默认的TCP头部设置
+        // TCP_HEADER newHeader = new TCP_HEADER();
+
+        // 在rdt_send方法中创建包时
         TCP_HEADER newHeader = new TCP_HEADER();
         newHeader.setTh_seq(nextSeqNum);
-        newHeader.setTh_ack(0);
+        newHeader.setTh_ack(0);  // ACK号由接收方设置
         newHeader.setTh_eflag((byte)7);
+// 复制其他必要的头部字段...
 
         TCP_SEGMENT newSegment = new TCP_SEGMENT();
         newSegment.setData(appData);
 
         tcpPack = new TCP_PACKET(newHeader, newSegment, destinAddr);
 
-        // 计算校验和
+// 计算校验和
         short checksum = CheckSum.computeChkSum(tcpPack);
         newHeader.setTh_sum(checksum);
 
-        // 保存包
-        packets.put(nextSeqNum, tcpPack);
+        // 添加到已发送队列
+        sentPackets.add(tcpPack);
 
-        // 记录发送时间
-        System.out.println("Sending packet seq=" + nextSeqNum +
-                " (cwnd=" + cwnd + ", ssthresh=" + ssthresh + ")");
+        System.out.println("Added packet seq=" + nextSeqNum + " to window");
+        System.out.println("Window contents after adding: " + getWindowContents());
 
         // 发送包
+        System.out.println("Sending packet seq=" + nextSeqNum);
         udt_send(tcpPack);
+
+        // 如果这是第一个包，启动定时器
+        if (sentPackets.size() == 1) {
+            System.out.println("Starting timer for window base=" + baseSeq);
+            startTimer();
+        }
 
         // 更新下一个序列号
         nextSeqNum++;
+
+        System.out.println("Final state: baseSeq=" + baseSeq + ", nextSeqNum=" + nextSeqNum);
     }
 
-    // 启动全局计时器
-    private void startGlobalTimer() {
-        globalTimer = new Timer();
-        globalTimer.schedule(new TimerTask() {
+    private void startTimer() {
+        // 取消现有定时器
+        if (timer != null) {
+            timer.cancel();
+        }
+        timer = new Timer();
+
+        // 启动新定时器
+        timer.schedule(new TimerTask() {
             @Override
             public void run() {
-                checkTimeout();
+                timeoutCount++;
+                System.out.println("\n=== TIMEOUT #" + timeoutCount + " ===");
+                handleTimeout();
             }
-        }, 0, 800);  // 每200ms检查一次超时
-    }
+        }, 200);
 
-    // 检查超时
-    private void checkTimeout() {
-        boolean hasTimeout = false;
-
-        // 遍历所有未确认的包（序号大于lastACKSeq）
-        for (int seq : packets.keySet()) {
-            if (seq > lastACKSeq) {  // 只检查未确认的包
-                hasTimeout = true;  // 假设有超时
-                System.out.println("Timeout for seq: " + seq);
-                TCP_PACKET packet = packets.get(seq);
-                client.send(packet);  // 重传
-            }
-        }
-
-        // 只有当存在超时的包时才进行窗口重置
-        if (hasTimeout) {
-            timeoutCount++;
-            System.out.println("\n=== TAHOE: Timeout detected, reducing window ===");
-            System.out.println("cwnd " + cwnd + " to 1");
-            System.out.println("ssthresh " + ssthresh + " to " + Math.max(cwnd / 2, 2));
-
-            // Tahoe: 发生超时，ssthresh设为当前cwnd的一半（至少为2），cwnd重置为1
-            ssthresh = Math.max(cwnd / 2, 2);
-            cwnd = 1;
-            ConAck = 0;  // 重置累计ACK计数
-        }
+        System.out.println("Timer started (will expire in 1 second)");
     }
 
     @Override
     public void udt_send(TCP_PACKET stcpPack) {
+        // 打印发送的包信息
         int seq = stcpPack.getTcpH().getTh_seq();
-        System.out.println("[Network] Sending packet seq=" + seq +
-                " (cwnd=" + cwnd + ", ssthresh=" + ssthresh + ")");
+        System.out.println("[Network] Sending packet seq=" + seq + " to network");
+
+        // 设置错误控制标志
+        tcpH.setTh_eflag((byte)2);
+
+        // 实际发送
         client.send(stcpPack);
+    }
+
+    private void handleTimeout() {
+        System.out.println("=== TIMEOUT HANDLER ===");
+        System.out.println("Current baseSeq: " + baseSeq);
+        System.out.println("Window contents: " + getWindowContents());
+
+        if (sentPackets.isEmpty()) {
+            System.out.println("Window is empty, nothing to retransmit");
+            return;
+        }
+
+        // ✨ 关键：重传所有在窗口中的包
+        System.out.println("Go-Back-N: Retransmitting ALL packets in window");
+
+        // 创建一个副本来遍历，避免并发修改问题
+        LinkedList<TCP_PACKET> packetsToRetransmit = new LinkedList<>(sentPackets);
+
+        for (TCP_PACKET packet : packetsToRetransmit) {
+            int seq = packet.getTcpH().getTh_seq();
+            System.out.println("Retransmitting seq=" + seq);
+
+            // 重新计算校验和
+            short checksum = CheckSum.computeChkSum(packet);
+            packet.getTcpH().setTh_sum(checksum);
+
+            udt_send(packet);
+        }
+
+        // 重启定时器
+        System.out.println("Restarting timer after retransmission");
+        startTimer();
     }
 
     @Override
@@ -143,14 +165,13 @@ public class TCP_Sender extends TCP_Sender_ADT {
         short computedChkSum = CheckSum.computeChkSum(recvPack);
         short receivedChkSum = recvPack.getTcpH().getTh_sum();
 
-        System.out.println("ACK checksum - Computed: " + computedChkSum +
-                ", Received: " + receivedChkSum);
+        System.out.println("ACK checksum - Computed: " + computedChkSum + ", Received: " + receivedChkSum);
 
         if (computedChkSum == receivedChkSum) {
             int ackNum = recvPack.getTcpH().getTh_ack();
             System.out.println("Valid ACK received: " + ackNum);
             System.out.println("Current baseSeq: " + baseSeq);
-            System.out.println("Current cwnd=" + cwnd + ", ssthresh=" + ssthresh);
+            System.out.println("Window before ACK: " + getWindowContents());
 
             processAck(ackNum);
         } else {
@@ -160,81 +181,59 @@ public class TCP_Sender extends TCP_Sender_ADT {
 
     private void processAck(int ackNum) {
         System.out.println("Processing ACK=" + ackNum);
+        System.out.println("Current baseSeq: " + baseSeq);
+        System.out.println("Window contents: " + getWindowContents());
 
-        // Tahoe: 累积确认
-        if (ackNum > lastACKSeq) {
-            // 新的ACK，更新lastACKSeq
-            lastACKSeq = ackNum;
-            duplicateACKCount = 0;  // 重置重复ACK计数
+        //
+        // 累积确认：所有序列号 <= ackNum 的包都已确认
 
-            // 更新baseSeq
-            if (ackNum >= baseSeq) {
-                // 移除已确认的包
-                Iterator<Integer> it = packets.keySet().iterator();
-                while (it.hasNext()) {
-                    int seq = it.next();
-                    if (seq <= ackNum) {
-                        it.remove();
-                    }
-                }
-                baseSeq = ackNum + 1;
-            }
+        if (ackNum < baseSeq) {
+            // 旧的ACK，忽略
+            System.out.println("Old ACK (ackNum < baseSeq), ignoring");
+            return;
+        }
 
-            // Tahoe拥塞控制
-            updateCongestionWindow();
+        // 累积确认：移除所有序列号 <= ackNum 的包
+        int removedCount = 0;
+        while (!sentPackets.isEmpty()) {
+            TCP_PACKET firstPacket = sentPackets.getFirst();
+            int firstSeq = firstPacket.getTcpH().getTh_seq();
 
-        } else if (ackNum == lastACKSeq) {
-            // 重复ACK
-            duplicateACKCount++;
-            System.out.println("Duplicate ACK #" + duplicateACKCount + " for seq=" + ackNum);
-
-            // Tahoe: 3个重复ACK触发快速重传
-            if (duplicateACKCount >= 3) {
-                System.out.println("\n=== TAHOE: Fast Retransmit for seq=" + (ackNum + 1) + " ===");
-                fastRetransmit(ackNum + 1);
+            if (firstSeq <= ackNum) {
+                sentPackets.removeFirst();
+                removedCount++;
+                System.out.println("Removed confirmed packet seq=" + firstSeq);
+            } else {
+                break;
             }
         }
 
-        System.out.println("New baseSeq: " + baseSeq);
-        System.out.println("New cwnd=" + cwnd + ", ssthresh=" + ssthresh);
-    }
+        System.out.println("Removed " + removedCount + " packets from window");
 
-    // Tahoe拥塞窗口更新
-    private void updateCongestionWindow() {
-        // 判断当前处于慢启动阶段还是拥塞避免阶段
-        if (cwnd < ssthresh) { // 如果拥塞窗口小于慢启动阈值，执行慢启动
-            System.out.println("Slow Start: cwnd " + cwnd + " -> " + (cwnd + 1));
-            cwnd++; // 每收到一个新ACK，窗口大小加1，实现指数级增长
-        } else { // 如果已经超过慢启动阈值，进入拥塞避免阶段
-            ConAck++; // 累计ACK计数
-            if (ConAck >= cwnd) { // 累计收到的ACK数达到窗口大小
-                ConAck -= cwnd; // 减去当前窗口大小，重置计数
-                System.out.println("Congestion Avoidance: cwnd " + cwnd + " -> " + (cwnd + 1));
-                cwnd++; // 窗口以线性增长方式增加1
+        // 重置重复ACK计数
+        duplicateAckCount = 0;
+
+        // 更新baseSeq
+        if (!sentPackets.isEmpty()) {
+            baseSeq = sentPackets.getFirst().getTcpH().getTh_seq();
+            System.out.println("New baseSeq (from window): " + baseSeq);
+
+            // 重启定时器
+            System.out.println("Restarting timer for new baseSeq=" + baseSeq);
+            startTimer();
+        } else {
+            baseSeq = nextSeqNum;
+            System.out.println("Window empty, new baseSeq (nextSeqNum): " + baseSeq);
+
+            // 停止定时器
+            System.out.println("Stopping timer (window empty)");
+            if (timer != null) {
+                timer.cancel();
+                timer = null;
             }
         }
-    }
 
-    // 快速重传
-    private void fastRetransmit(int seqNum) {
-        if (packets.containsKey(seqNum)) {
-            TCP_PACKET packet = packets.get(seqNum);
-            System.out.println("Fast retransmitting seq=" + seqNum);
-
-            // 重新计算校验和
-            short checksum = CheckSum.computeChkSum(packet);
-            packet.getTcpH().setTh_sum(checksum);
-
-            udt_send(packet);
-
-            // Tahoe: 快速重传后，ssthresh设为当前cwnd的一半，cwnd重置为1
-            System.out.println("After fast retransmit: ssthresh " + ssthresh +
-                    " to " + Math.max(cwnd / 2, 2) +
-                    ", cwnd " + cwnd + " to 1");
-            ssthresh = Math.max(cwnd / 2, 2);
-            cwnd = 1;
-            ConAck = 0;
-        }
+        System.out.println("Window after ACK: " + getWindowContents());
     }
 
     @Override
@@ -242,17 +241,43 @@ public class TCP_Sender extends TCP_Sender_ADT {
         // 空实现
     }
 
-    // 获取当前窗口状态（调试用）
-    private String getWindowState() {
+    private String getWindowContents() {
+        if (sentPackets.isEmpty()) {
+            return "[]";
+        }
+
         StringBuilder sb = new StringBuilder("[");
-        for (int seq = baseSeq; seq < nextSeqNum; seq++) {
-            if (seq > baseSeq) sb.append(" ");
-            sb.append(seq);
-            if (seq <= lastACKSeq) {
-                sb.append("(A)");  // A表示已确认
-            }
+        for (TCP_PACKET packet : sentPackets) {
+            int seq = packet.getTcpH().getTh_seq();
+            sb.append(seq).append(" ");
+        }
+        sb.deleteCharAt(sb.length() - 1);  // 移除最后一个空格
+        sb.append("]");
+        return sb.toString();
+    }
+
+    private String getWindowSequences() {
+        StringBuilder sb = new StringBuilder("[");
+        int expectedCount = 0;
+        for (int seq = baseSeq; seq < nextSeqNum && expectedCount < WINDOW_SIZE; seq++) {
+            sb.append(seq).append(" ");
+            expectedCount++;
+        }
+        if (sb.length() > 1) {
+            sb.deleteCharAt(sb.length() - 1);
         }
         sb.append("]");
         return sb.toString();
+    }
+
+    // 添加一个方法来打印完整状态
+    private void printFullState() {
+        System.out.println("\n=== FULL STATE ===");
+        System.out.println("baseSeq: " + baseSeq);
+        System.out.println("nextSeqNum: " + nextSeqNum);
+        System.out.println("Window size: " + sentPackets.size() + "/" + WINDOW_SIZE);
+        System.out.println("Window contents: " + getWindowContents());
+        System.out.println("Expected window: " + getWindowSequences());
+        System.out.println("=== END STATE ===");
     }
 }

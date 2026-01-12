@@ -8,23 +8,19 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.util.*;
 
 public class TCP_Receiver extends TCP_Receiver_ADT {
 
     private TCP_PACKET ackPack;
     private int expectedSeq = 1;
-    private int lastAckSent = 0;
-
-    // Tahoe接收方：按序接收
-    private int lastDeliveredSeq = 0;  // 最近交付的序列号
+    private int lastAckSent = 0; // 记录最后发送的ACK号
 
     public TCP_Receiver() {
         super();
         super.initTCP_Receiver(this);
         expectedSeq = 1;
         lastAckSent = 0;
-        dataQueue = new LinkedList<>();
+        dataQueue = new java.util.LinkedList<>();
     }
 
     @Override
@@ -34,65 +30,70 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
 
         int recvSeq = recvPack.getTcpH().getTh_seq();
 
-        System.out.println("\n=== RECEIVER ===");
-        System.out.println("Received seq=" + recvSeq + ", expected=" + expectedSeq);
+        System.out.println("Receiver: received seq=" + recvSeq +
+                ", expected=" + expectedSeq);
 
         if(computedChkSum == receivedChkSum) {
             // 校验和正确
             System.out.println("Checksum correct for packet: " + recvSeq);
 
-            // Tahoe: 累积确认，只确认按序到达的包
             if (recvSeq == expectedSeq) {
-                // 按序到达
-                System.out.println("In-order packet received: seq=" + recvSeq);
-
                 // 1. 将数据插入data队列
                 dataQueue.add(recvPack.getTcpS().getData());
 
                 // 2. 更新期望序列号
                 expectedSeq++;
+
+                // 3. ✨ 关键：发送已确认的包序号（recvSeq）
+                sendAck(recvSeq, recvPack.getSourceAddr());
                 lastAckSent = recvSeq;
 
-                // 3. 发送累积ACK
-                sendAck(lastAckSent, recvPack.getSourceAddr());
+                System.out.println("In-order packet received, new expectedSeq: " + expectedSeq);
 
                 // 4. 尝试交付数据
                 if(dataQueue.size() >= 20) {
                     deliver_data();
                 }
-            } else if (recvSeq > expectedSeq) {
-                // 乱序到达，缓存或丢弃（这里简单实现为丢弃并发送重复ACK）
-                System.out.println("Out-of-order packet, sending duplicate ACK for seq=" + (expectedSeq - 1));
-                // 发送上一个正确接收包的ACK（重复ACK）
+            } else if (recvSeq < expectedSeq) {
+                // 重复的旧包
+                System.out.println("Duplicate packet: " + recvSeq +
+                        " (already received, expected: " + expectedSeq + ")");
+
+                // 发送已确认的最高序列号
                 sendAck(expectedSeq - 1, recvPack.getSourceAddr());
+                lastAckSent = expectedSeq - 1;
             } else {
-                // 重复包
-                System.out.println("Duplicate packet: seq=" + recvSeq);
-                // 发送累积ACK
-                sendAck(lastAckSent, recvPack.getSourceAddr());
+                // 乱序到达的分组
+                System.out.println("Out-of-order packet: " + recvSeq +
+                        " (expected: " + expectedSeq + ")");
+
+                // Go-Back-N: 发送重复ACK（确认最后一个按序接收的分组）
+                sendAck(expectedSeq - 1, recvPack.getSourceAddr());
+                lastAckSent = expectedSeq - 1;
             }
         } else {
             // 校验和错误
             System.out.println("Checksum error! Packet corrupted: " + recvSeq);
-            // 发送上一个正确接收包的ACK
+
+            // 发送重复ACK
             sendAck(expectedSeq - 1, recvPack.getSourceAddr());
             lastAckSent = expectedSeq - 1;
         }
+
+        System.out.println();
     }
 
     private void sendAck(int ackSeq, InetAddress destAddr) {
-        if (ackSeq == lastAckSent && ackSeq > 0) {
-            System.out.println("Duplicate ACK for seq: " + ackSeq);
-        }
-
-        tcpH.setTh_seq(0);
+        // 设置th_seq为期望的下一个序号（ackSeq+1）
+        // 这样发送方才能知道接收方期望的序号
+        tcpH.setTh_seq(ackSeq + 1);  // 期望的下一个序号
         tcpH.setTh_ack(ackSeq);
 
         ackPack = new TCP_PACKET(tcpH, tcpS, destAddr);
         tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
         reply(ackPack);
 
-        System.out.println("Sent ACK for seq: " + ackSeq);
+        System.out.println("Sent ACK for seq: " + ackSeq + ", expect next: " + (ackSeq + 1));
     }
 
     @Override
